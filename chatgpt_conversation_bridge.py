@@ -49,6 +49,7 @@ import html as html_lib
 import zipfile
 import datetime as _dt
 import time
+from email.utils import parsedate_to_datetime
 from tzlocal import get_localzone
 from xml.etree import ElementTree as ET
 import json
@@ -64,6 +65,110 @@ from curl_cffi import requests
 
 class ExtractionError(RuntimeError):
     pass
+
+
+class HTTPStatusError(RuntimeError):
+    """HTTP response error retaining the response status code."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+# Keep network limits together so retrieval behavior is easy to review and tune.
+SHARE_PAGE_TIMEOUT = (20, 180)
+CONVERSATION_JSON_TIMEOUT = (20, 180)
+IMAGE_RESOLVER_TIMEOUT = (20, 60)
+IMAGE_DOWNLOAD_TIMEOUT = (20, 180)
+MAX_REQUEST_ATTEMPTS = 3
+RETRY_BACKOFF_BASE_SECONDS = 2
+MAX_RETRY_AFTER_SECONDS = 60
+RETRYABLE_HTTP_STATUS_CODES = {
+    408,  # Request Timeout
+    429,  # Too Many Requests
+    500,
+    502,
+    503,
+    504,
+}
+
+
+def _retry_after_seconds(response: Any) -> float | None:
+    """Return a bounded Retry-After delay, if the response provides one."""
+    headers = getattr(response, "headers", None) or {}
+    value = headers.get("Retry-After") or headers.get("retry-after")
+    if value is None:
+        return None
+
+    try:
+        delay = float(value)
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(str(value))
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=_dt.timezone.utc)
+            delay = (
+                retry_at - _dt.datetime.now(_dt.timezone.utc)
+            ).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    if delay != delay:  # Ignore a malformed NaN value.
+        return None
+    return min(max(delay, 0.0), float(MAX_RETRY_AFTER_SECONDS))
+
+
+def _request_with_retries(
+    session: Any,
+    url: str,
+    *,
+    timeout: tuple[int, int],
+    operation: str,
+) -> Any:
+    """GET a URL, retrying transient network failures and HTTP statuses."""
+    for attempt in range(1, MAX_REQUEST_ATTEMPTS + 1):
+        retry_error = None
+        retry_delay = None
+
+        try:
+            response = session.get(url, timeout=timeout)
+        except requests.exceptions.RequestException as exc:
+            # curl_cffi's request exception base class covers its connection
+            # and timeout failures; invalid URLs and unrelated errors are not
+            # swallowed or retried.
+            retry_error = exc
+        else:
+            status_code = getattr(response, "status_code", None)
+            if isinstance(status_code, int) and status_code >= 400:
+                error = HTTPStatusError(
+                    status_code,
+                    f"{operation} returned HTTP status {status_code}",
+                )
+                if status_code not in RETRYABLE_HTTP_STATUS_CODES:
+                    raise error
+                retry_error = error
+                retry_delay = _retry_after_seconds(response)
+            else:
+                return response
+
+        if attempt == MAX_REQUEST_ATTEMPTS:
+            raise retry_error
+
+        if retry_delay is None:
+            retry_delay = min(
+                RETRY_BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)),
+                MAX_RETRY_AFTER_SECONDS,
+            )
+
+        print(
+            f"WARNING: {operation} failed "
+            f"(attempt {attempt}/{MAX_REQUEST_ATTEMPTS}): {retry_error}; "
+            f"Retrying in {retry_delay:g}s..."
+        )
+        time.sleep(retry_delay)
+
+    raise RuntimeError(f"Could not complete {operation} request.")
+
 
 def sanitize_filesystem_basename(title: str) -> str:
     """Return a portable filesystem basename derived from a conversation title."""
@@ -1250,12 +1355,19 @@ def load_public_share_conversation(
     try:
         session = requests.Session(impersonate="chrome")
 
-        share_response = session.get(canonical_share_url)
-        share_response.raise_for_status()
+        _request_with_retries(
+            session,
+            canonical_share_url,
+            timeout=SHARE_PAGE_TIMEOUT,
+            operation="Shared conversation page retrieval",
+        )
 
-        api_response = session.get(api_url)
-        api_response.raise_for_status()
-
+        api_response = _request_with_retries(
+            session,
+            api_url,
+            timeout=CONVERSATION_JSON_TIMEOUT,
+            operation="Conversation JSON retrieval",
+        )
         conversation = api_response.json()
 
     except Exception as exc:
@@ -1270,12 +1382,19 @@ def load_public_share_conversation(
 
     return conversation, session, share_id
 
+
 def load_public_share_image(
     session: Any,
     share_id: str,
     upload: dict[str, Any],
 ) -> bytes | None:
-    """Retrieve one public-share image from its stable file ID."""
+    """Retrieve one public-share image; skip unavailable assets gracefully.
+
+    Transient request failures are retried first. If an individual image is
+    still unavailable (including a permanent 4xx response), the rest of the
+    conversation can continue to be archived with the existing placeholder
+    behavior.
+    """
     asset_pointer = upload.get("asset_pointer")
 
     if not (
@@ -1295,34 +1414,82 @@ def load_public_share_image(
     )
 
     try:
-        resolver_response = session.get(resolver_url)
-        resolver_response.raise_for_status()
+        resolver_response = _request_with_retries(
+            session,
+            resolver_url,
+            timeout=IMAGE_RESOLVER_TIMEOUT,
+            operation=f"Image resolver for {file_id}",
+        )
         resolver = resolver_response.json()
-    except Exception as exc:
-        raise ExtractionError(
-            f"Could not resolve uploaded image {file_id}: {exc}"
-        ) from exc
+    except HTTPStatusError as exc:
+        if exc.status_code in RETRYABLE_HTTP_STATUS_CODES:
+            print(
+                f"\nWARNING: Could not resolve image "
+                f"{file_id} after {MAX_REQUEST_ATTEMPTS} attempts: "
+                f"HTTP {exc.status_code}"
+            )
+        else:
+            print(
+                f"\nWARNING: Image unavailable: {file_id} "
+                f"(HTTP {exc.status_code})"
+            )
+        return None
+    except requests.exceptions.RequestException as exc:
+        print(
+            f"\nWARNING: Could not resolve image "
+            f"{file_id} after {MAX_REQUEST_ATTEMPTS} attempts: {exc}"
+        )
+        return None
+    except ValueError as exc:
+        print(
+            f"\nWARNING: Image unavailable: {file_id} "
+            f"(invalid resolver response: {exc})"
+        )
+        return None
 
     if not isinstance(resolver, dict):
+        print(f"\nWARNING: Image unavailable: {file_id}")
         return None
 
     if resolver.get("status") != "success":
+        print(f"\nWARNING: Image unavailable: {file_id}")
         return None
 
     download_url = resolver.get("download_url")
 
     if not isinstance(download_url, str) or not download_url:
+        print(f"\nWARNING: Image unavailable: {file_id}")
         return None
 
     try:
-        image_response = session.get(download_url)
-        image_response.raise_for_status()
-    except Exception as exc:
-        raise ExtractionError(
-            f"Could not download uploaded image {file_id}: {exc}"
-        ) from exc
+        image_response = _request_with_retries(
+            session,
+            download_url,
+            timeout=IMAGE_DOWNLOAD_TIMEOUT,
+            operation=f"Image download for {file_id}",
+        )
+    except HTTPStatusError as exc:
+        if exc.status_code in RETRYABLE_HTTP_STATUS_CODES:
+            print(
+                f"\nWARNING: Could not download image "
+                f"{file_id} after {MAX_REQUEST_ATTEMPTS} attempts: "
+                f"HTTP {exc.status_code}"
+            )
+        else:
+            print(
+                f"\nWARNING: Image unavailable: {file_id} "
+                f"(HTTP {exc.status_code})"
+            )
+        return None
+    except requests.exceptions.RequestException as exc:
+        print(
+            f"\nWARNING: Could not download image "
+            f"{file_id} after {MAX_REQUEST_ATTEMPTS} attempts: {exc}"
+        )
+        return None
 
     return image_response.content
+
 
 def create_public_share_archive(
     conversation: dict[str, Any],
